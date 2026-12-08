@@ -291,7 +291,7 @@ std::optional<std::vector<std::pair<uint64_t, bool>>> CDRMRenderer::getModsForFo
     mods.resize(len);
     external.resize(len);
 
-    if (!proc.eglQueryDmaBufModifiersEXT(egl.display, format, len, mods.data(), external.data(), &len) || len < 0 || len > static_cast<EGLint>(mods.size())) {
+    if (!proc.eglQueryDmaBufModifiersEXT(egl.display, format, len, mods.data(), external.data(), &len) || len < 0 || len > sc<EGLint>(mods.size())) {
         backend->log(AQ_LOG_ERROR, std::format("EGL: eglQueryDmaBufModifiersEXT failed for format {}", fourccToName(format)));
         return std::nullopt;
     }
@@ -330,7 +330,7 @@ bool CDRMRenderer::initDRMFormats() {
     }
     formats.resize(len);
 
-    if (!proc.eglQueryDmaBufFormatsEXT(egl.display, len, formats.data(), &len) || len < 0 || len > static_cast<EGLint>(formats.size())) {
+    if (!proc.eglQueryDmaBufFormatsEXT(egl.display, len, formats.data(), &len) || len < 0 || len > sc<EGLint>(formats.size())) {
         backend->log(AQ_LOG_ERROR, "EGL: Failed to query formats");
         return false;
     }
@@ -390,6 +390,11 @@ bool CDRMRenderer::initDRMFormats() {
 }
 
 Aquamarine::CDRMRenderer::~CDRMRenderer() {
+    if (egl.lastBlitSync)
+        proc.eglDestroySyncKHR(egl.display, egl.lastBlitSync);
+    if (egl.lastBlitSyncFD >= 0)
+        close(egl.lastBlitSyncFD);
+
     if (egl.display)
         eglMakeCurrent(egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 
@@ -798,9 +803,13 @@ CGLTex CDRMRenderer::glTex(Hyprutils::Memory::CSharedPointer<IBuffer> buffa) {
 
 constexpr GLenum PIXEL_BUFFER_FORMAT = GL_RGBA;
 
-bool             CDRMRenderer::readBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buf, std::span<uint8_t> out, GLenum format, uint32_t stride) {
+bool             CDRMRenderer::readBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buf, std::span<uint8_t> out, GLenum format, uint32_t stride, int waitFD) {
     CEglContextGuard eglContext(*this);
-    auto             att = buf->attachments.get<CDRMRendererBufferOutputAttachment>();
+    // Server-side waits only order commands in the current context, not the blitting GPU's context.
+    if (waitFD >= 0 && !CFileDescriptor::isReadable(waitFD))
+        waitOnSync(waitFD);
+
+    auto att = buf->attachments.get<CDRMRendererBufferOutputAttachment>();
     if (!att || att->renderer != self) {
         att = makeShared<CDRMRendererBufferOutputAttachment>(self, nullptr, 0, 0);
         buf->attachments.add(att);
@@ -1015,7 +1024,7 @@ CDRMRenderer::SBlitResult CDRMRenderer::blit(SP<IBuffer> from, SP<IBuffer> to, S
 
         if (!intermediateBuf.empty() && primaryRenderer) {
             // Note: this might modify from's output attachment
-            if (!primaryRenderer->readBuffer(from, intermediateBuf)) {
+            if (!primaryRenderer->readBuffer(from, intermediateBuf, PIXEL_BUFFER_FORMAT, 0, waitFD)) {
                 backend->log(AQ_LOG_ERROR, "EGL (blit): source readback failed for intermediate buffer");
                 return {};
             }

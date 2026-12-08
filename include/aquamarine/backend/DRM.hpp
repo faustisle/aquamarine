@@ -118,6 +118,7 @@ namespace Aquamarine {
 
     struct SDRMPlane {
         bool                                         init(drmModePlane* plane);
+        void                                         initSizeHints();
 
         uint64_t                                     type      = 0;
         uint32_t                                     id        = 0;
@@ -132,6 +133,7 @@ namespace Aquamarine {
         // When formatsAsyncKnown is false the driver does not expose a restriction.
         std::vector<SDRMFormat> formatsAsync;
         bool                    formatsAsyncKnown = false;
+        SCursorPlaneSizeHints   sizeHints;
 
         union UDRMPlaneProps {
             struct {
@@ -139,6 +141,7 @@ namespace Aquamarine {
                 uint32_t rotation;         // Not guaranteed to exist
                 uint32_t in_formats;       // Not guaranteed to exist
                 uint32_t in_formats_async; // Not guaranteed to exist
+                uint32_t size_hints;       // Not guaranteed to exist
 
                 // atomic-modesetting only
 
@@ -252,6 +255,7 @@ namespace Aquamarine {
         virtual void                                                      setCursorVisible(bool visible);
         virtual bool                                                      hasCursorPlane() const;
         virtual Hyprutils::Math::Vector2D                                 cursorPlaneSize();
+        virtual const SCursorPlaneSizeHints&                              cursorPlaneSizeHints() const;
         virtual std::optional<std::chrono::steady_clock::time_point>      nextVBlank() const;
         virtual size_t                                                    getGammaSize();
         virtual size_t                                                    getDeGammaSize();
@@ -573,7 +577,7 @@ namespace Aquamarine {
         std::chrono::microseconds                                     commitLeadTime = std::chrono::microseconds{2000};
 
         Hyprutils::Memory::CSharedPointer<CDRMDumbAllocator>          dumbAllocator;
-        bool                                                          cpuCopyFallback  = false;
+        bool                                                          cpuCopyFallback = false;
 
         bool                                                          atomic = false;
 

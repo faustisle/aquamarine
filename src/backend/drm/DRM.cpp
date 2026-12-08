@@ -410,24 +410,25 @@ void Aquamarine::CDRMBackend::stopCommitThread() {
     flushAsyncCommitEvents();
     auto RESULTS = commitThread->stopAndDrain();
     for (auto& result : RESULTS) {
-        auto* DATA        = dynamic_cast<CDRMAsyncCommitData*>(result.request->data.get());
-        auto* ATOMIC_IMPL = dynamic_cast<CDRMAtomicImpl*>(impl.get());
-        if (!DATA || !DATA->request || !ATOMIC_IMPL)
+        auto* DATA = dynamic_cast<CDRMAsyncCommitData*>(result.request->data.get());
+        if (!DATA || !DATA->request)
             continue;
 
         const bool SUBMITTED = result.status == CDRMCommitThread::AQ_DRM_COMMIT_THREAD_SUBMITTED;
-        if (SUBMITTED)
+        if (SUBMITTED) {
             DATA->mgpuAcquired = false;
-        ATOMIC_IMPL->finalizeAsync(*DATA->request, DATA->connector, DATA->commitData, SUBMITTED);
-
-        if (SUBMITTED && DATA->connector && DATA->output && DATA->connector->output == DATA->output) {
-            DATA->connector->applyCommit(DATA->commitData);
-            for (const auto& fb : DATA->commitData.retiredFBs)
-                DATA->connector->releaseFBBuffer(fb);
-        }
-
-        if (!SUBMITTED)
+            DATA->request->apply(DATA->commitData);
+            if (DATA->connector && DATA->output && DATA->connector->output == DATA->output) {
+                if (DATA->commitData.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_OUT_FENCE)
+                    DATA->output->state->internalState.explicitOutFence = DATA->commitData.outputState.explicitOutFence;
+                DATA->connector->applyCommit(DATA->commitData);
+                for (const auto& fb : DATA->commitData.retiredFBs)
+                    DATA->connector->releaseFBBuffer(fb);
+            }
+        } else {
+            DATA->request->rollback(DATA->commitData);
             DATA->rollbackMgpu();
+        }
         DATA->releasePins();
         if (!SUBMITTED && DATA->output && DATA->snapshot)
             DATA->output->state->rearm(*DATA->snapshot);
@@ -506,27 +507,31 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
     if (!commitThread || m_pendingAsyncCommitEvents > 0)
         return;
 
-    auto* atomicImpl = dynamic_cast<CDRMAtomicImpl*>(impl.get());
-    auto  results    = commitThread->drainResults();
+    auto results = commitThread->drainResults();
     for (auto& result : results) {
         auto* data = dynamic_cast<CDRMAsyncCommitData*>(result.request->data.get());
-        if (!data || !data->request || !atomicImpl)
+        if (!data || !data->request)
             continue;
 
         const bool SUBMITTED = result.status == CDRMCommitThread::AQ_DRM_COMMIT_THREAD_SUBMITTED;
-        if (SUBMITTED)
-            data->mgpuAcquired = false;
-        atomicImpl->finalizeAsync(*data->request, data->connector, data->commitData, SUBMITTED);
-
         const auto OUTPUT    = data->output;
         const auto CONNECTOR = data->connector;
         const auto CRTC      = CONNECTOR ? CONNECTOR->crtc : nullptr;
 
-        if (SUBMITTED)
-            applyAsyncCommitResult(*data);
-
-        if (!SUBMITTED)
+        if (SUBMITTED) {
+            data->mgpuAcquired = false;
+            data->request->apply(data->commitData);
+            if (CONNECTOR && OUTPUT && CONNECTOR->output == OUTPUT) {
+                if (data->commitData.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_OUT_FENCE)
+                    OUTPUT->state->internalState.explicitOutFence = data->commitData.outputState.explicitOutFence;
+                CONNECTOR->applyCommit(data->commitData);
+                for (const auto& fb : data->commitData.retiredFBs)
+                    CONNECTOR->releaseFBBuffer(fb);
+            }
+        } else {
+            data->request->rollback(data->commitData);
             data->rollbackMgpu();
+        }
         data->releasePins();
 
         const bool CURRENT = OUTPUT && result.request->ownerID == OUTPUT->asyncOwnerID && OUTPUT->pendingAsyncCommit == result.request->id;
@@ -742,7 +747,7 @@ bool Aquamarine::CDRMBackend::checkFeatures() {
     if (drmGetCap(gpu->fd, DRM_CAP_CURSOR_HEIGHT, &curH))
         curH = 64;
 
-    drmProps.cursorSize = Hyprutils::Math::Vector2D{(double)curW, (double)curH};
+    drmProps.cursorSize = Hyprutils::Math::Vector2D{sc<double>(curW), sc<double>(curH)};
 
     uint64_t cap = 0;
     if (drmGetCap(gpu->fd, DRM_CAP_PRIME, &cap) || !(cap & DRM_PRIME_CAP_IMPORT)) {
@@ -988,7 +993,7 @@ void Aquamarine::CDRMBackend::buildGlFormats(const std::vector<SGLFormat>& fmts)
         });
     }
 
-    glFormats = result;
+    glFormats = std::move(result);
 }
 
 void Aquamarine::CDRMBackend::recheckCRTCs() {
@@ -1769,6 +1774,9 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
         backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Plane {} has {} async formats", id, formatsAsync.size()));
     }
 
+    if (props.values.size_hints && type == DRM_PLANE_TYPE_CURSOR)
+        initSizeHints();
+
     for (size_t i = 0; i < backend->crtcs.size(); ++i) {
         uint32_t crtcBit = (1 << i);
         if (!(plane->possible_crtcs & crtcBit))
@@ -1789,6 +1797,30 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
     return true;
 }
 
+void Aquamarine::SDRMPlane::initSizeHints() {
+    uint64_t blobID = 0;
+    if (!getDRMProp(backend->gpu->fd, id, props.values.size_hints, &blobID) || !blobID)
+        return;
+
+    auto blob = drmModeGetPropertyBlob(backend->gpu->fd, blobID);
+    if (!blob)
+        return;
+
+    const auto* hints = sc<const drm_plane_size_hint*>(blob->data);
+    const auto  count = blob->length / sizeof(drm_plane_size_hint);
+
+    for (size_t i = 0; i < count; ++i) {
+        const auto& hint = hints[i];
+        if (!hint.width || !hint.height)
+            continue;
+
+        sizeHints.sizes.emplace_back(hint.width, hint.height);
+        backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Plane {} has size hint {}x{}", id, hint.width, hint.height));
+    }
+
+    drmModeFreePropertyBlob(blob);
+}
+
 SP<SDRMCRTC> Aquamarine::SDRMConnector::getCurrentCRTC(const drmModeConnector* connector) {
     uint32_t crtcID = 0;
     if (props.values.crtc_id) {
@@ -1798,7 +1830,7 @@ SP<SDRMCRTC> Aquamarine::SDRMConnector::getCurrentCRTC(const drmModeConnector* c
             backend->backend->log(AQ_LOG_ERROR, "drm: Failed to get CRTC_ID");
             return nullptr;
         }
-        crtcID = static_cast<uint32_t>(value);
+        crtcID = sc<uint32_t>(value);
     } else if (connector->encoder_id) {
         TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Using encoder_id for finding crtc"));
         auto encoder = drmModeGetEncoder(backend->gpu->fd, connector->encoder_id);
@@ -1857,7 +1889,7 @@ void Aquamarine::SDRMConnector::parseTileInfo() {
         return;
 
     size_t blobLen  = 0;
-    char*  blobData = (char*)getDRMPropBlob(backend->gpu->fd, id, props.values.tile, &blobLen);
+    char*  blobData = sc<char*>(getDRMPropBlob(backend->gpu->fd, id, props.values.tile, &blobLen));
     if (!blobData || blobLen == 0) {
         free(blobData);
         return;
@@ -1930,7 +1962,7 @@ Aquamarine::SDRMConnector::~SDRMConnector() {
 }
 
 static int32_t calculateRefresh(const drmModeModeInfo& mode) {
-    int32_t refresh = (mode.clock * 1000000LL / mode.htotal + mode.vtotal / 2) / mode.vtotal;
+    int32_t refresh = ((mode.clock * 1000000LL / mode.htotal) + (mode.vtotal / 2)) / mode.vtotal;
 
     if (mode.flags & DRM_MODE_FLAG_INTERLACE)
         refresh *= 2;
@@ -2024,6 +2056,7 @@ IOutput::SParsedEDID Aquamarine::SDRMConnector::parseEDID(std::vector<uint8_t> d
             .desiredMaxFrameAverageLuminance = hdr_static_metadata->desired_content_max_frame_avg_luminance,
             .desiredContentMinLuminance      = hdr_static_metadata->desired_content_min_luminance,
             .supportsPQ                      = hdr_static_metadata->pq,
+            .supportsHLG                     = hdr_static_metadata->hlg,
         };
     }
 
@@ -2122,7 +2155,7 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
     if (currentModeInfo)
         free(currentModeInfo);
 
-    output->physicalSize = {(double)connector->mmWidth, (double)connector->mmHeight};
+    output->physicalSize = {sc<double>(connector->mmWidth), sc<double>(connector->mmHeight)};
 
     backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Physical size {} (mm)", output->physicalSize));
 
@@ -2149,7 +2182,7 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
         backend->backend->log(AQ_LOG_ERROR, "drm: Failed to check max_bpc");
 
     size_t               edidLen  = 0;
-    uint8_t*             edidData = (uint8_t*)getDRMPropBlob(backend->gpu->fd, id, props.values.edid, &edidLen);
+    uint8_t*             edidData = sc<uint8_t*>(getDRMPropBlob(backend->gpu->fd, id, props.values.edid, &edidLen));
 
     std::vector<uint8_t> edid{edidData, edidData + edidLen};
     auto                 parsedEDID = parseEDID(edid);
@@ -2162,7 +2195,7 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
     output->make        = parsedEDID.make;
     output->model       = parsedEDID.model;
     output->serial      = parsedEDID.serial;
-    output->parsedEDID  = parsedEDID;
+    output->parsedEDID  = std::move(parsedEDID);
     output->description = std::format("{} {} {} ({})", make, model, serial, szName);
     output->needsFrame  = true;
 
@@ -2550,7 +2583,7 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
         return false;
     }
 
-    data.mainFB = drmFB;
+    data.mainFB = std::move(drmFB);
     if (connector->crtc->pendingCursor)
         data.cursorFB = connector->crtc->pendingCursor;
     else if (connector->crtc->cursor)
@@ -2777,7 +2810,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
         SP<CDRMFB> drmFB;
 
         if (blittedFB)
-            drmFB = blittedFB;
+            drmFB = std::move(blittedFB);
         else if (backend->shouldBlit()) {
             if (!backend->rendererState.renderer) {
                 backend->backend->log(AQ_LOG_DEBUG, "drm: No renderer attached to backend when required for blitting, initializing");
@@ -2860,7 +2893,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
             return false;
         }
 
-        data.mainFB = drmFB;
+        data.mainFB = std::move(drmFB);
     }
 
     // sometimes, our consumer could f up the swapchain format and change it without the state changing
@@ -2873,8 +2906,6 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
                                               fourccToName(STATE.drmFormat), fourccToName(params.format)));
             data.outputState.drmFormat = params.format;
             formatMismatch             = true;
-            // TODO: reject if tearing? We will miss a frame event!
-            flags &= ~DRM_MODE_PAGE_FLIP_ASYNC; // we cannot modeset with async pf
         }
     }
 
@@ -2920,7 +2951,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     if (data.modeset && data.mainFB && swapchain && data.mainFB->buffer->size != MODE->pixelSize && swapchain->currentOptions().size == MODE->pixelSize) {
         if (auto newBuf = swapchain->next(nullptr); newBuf) {
             if (auto newFB = CDRMFB::create(newBuf, backend, nullptr); newFB && !newFB->dead) {
-                data.mainFB           = newFB;
+                data.mainFB           = std::move(newFB);
                 acquiredModesetBuffer = true;
             } else
                 swapchain->rollback();
@@ -3153,6 +3184,13 @@ void Aquamarine::CDRMOutput::scheduleFrame(const scheduleFrameReason reason) {
 
 Vector2D Aquamarine::CDRMOutput::cursorPlaneSize() {
     return backend->drmProps.cursorSize;
+}
+
+const SCursorPlaneSizeHints& Aquamarine::CDRMOutput::cursorPlaneSizeHints() const {
+    if (!connector->crtc || !connector->crtc->cursor)
+        return IOutput::cursorPlaneSizeHints();
+
+    return connector->crtc->cursor->sizeHints;
 }
 
 bool Aquamarine::CDRMOutput::hasCursorPlane() const {
@@ -3447,14 +3485,14 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
 
         if (!RESULT.submitted) {
             connector->crtc->disarmPageFlip();
-            atomicImpl->finalizeAsync(*asyncDataPtr->request, connector, asyncDataPtr->commitData, false);
+            asyncDataPtr->request->rollback(asyncDataPtr->commitData);
             const auto ERROR = RESULT.error ? RESULT.error : EIO;
             backend->log(AQ_LOG_ERROR, std::format("drm: Immediate commit failed on {}: {}", name, strerror(ERROR)));
             return {.error = ERROR};
         }
 
         asyncDataPtr->mgpuAcquired = false;
-        atomicImpl->finalizeAsync(*asyncDataPtr->request, connector, asyncDataPtr->commitData, true);
+        asyncDataPtr->request->apply(asyncDataPtr->commitData);
         backend->applyAsyncCommitResult(*asyncDataPtr);
 
         pendingAsyncCommit = COMMIT_ID;
@@ -3491,7 +3529,7 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
     if (!COMMIT_ID) {
         auto* failedData = dynamic_cast<CDRMAsyncCommitData*>(request->data.get());
         if (failedData) {
-            atomicImpl->finalizeAsync(*failedData->request, connector, failedData->commitData, false);
+            failedData->request->rollback(failedData->commitData);
             failedData->rollbackMgpu();
             failedData->releasePins();
         }
@@ -3597,9 +3635,8 @@ int Aquamarine::CDRMOutput::getConnectorID() {
 }
 
 Aquamarine::CDRMOutput::CDRMOutput(const std::string& name_, Hyprutils::Memory::CWeakPointer<CDRMBackend> backend_, SP<SDRMConnector> connector_) :
-    backend(backend_), connector(connector_) {
+    backend(backend_), connector(connector_), asyncOwnerID(backend->nextAsyncOwnerID()) {
     name          = name_;
-    asyncOwnerID  = backend->nextAsyncOwnerID();
     cursorMailbox = makeAtomicShared<CDRMCursorPositionMailbox>();
     cursorMailbox->store(cursorPos);
 
@@ -3804,8 +3841,8 @@ void Aquamarine::SDRMConnectorCommitData::calculateMode(Hyprutils::Memory::CShar
 
     di_cvt_options options = {
         .red_blank_ver = DI_CVT_REDUCED_BLANKING_NONE,
-        .h_pixels      = (int)MODE->pixelSize.x,
-        .v_lines       = (int)MODE->pixelSize.y,
+        .h_pixels      = sc<int>(MODE->pixelSize.x),
+        .v_lines       = sc<int>(MODE->pixelSize.y),
         .ip_freq_rqd   = MODE->refreshRate ? MODE->refreshRate / 1000.0 : 60.0,
     };
     di_cvt_timing timing;
@@ -3818,19 +3855,19 @@ void Aquamarine::SDRMConnectorCommitData::calculateMode(Hyprutils::Memory::CShar
     uint16_t vsync_end   = vsync_start + timing.v_sync;
 
     modeInfo = drmModeModeInfo{
-        .clock       = (uint32_t)std::round(timing.act_pixel_freq * 1000),
-        .hdisplay    = (uint16_t)MODE->pixelSize.x,
+        .clock       = sc<uint32_t>(std::round(timing.act_pixel_freq * 1000)),
+        .hdisplay    = sc<uint16_t>(MODE->pixelSize.x),
         .hsync_start = hsync_start,
         .hsync_end   = hsync_end,
-        .htotal      = (uint16_t)(hsync_end + timing.h_back_porch),
-        .vdisplay    = (uint16_t)timing.v_lines_rnd,
+        .htotal      = sc<uint16_t>(hsync_end + timing.h_back_porch),
+        .vdisplay    = sc<uint16_t>(timing.v_lines_rnd),
         .vsync_start = vsync_start,
         .vsync_end   = vsync_end,
-        .vtotal      = (uint16_t)(vsync_end + timing.v_back_porch),
-        .vrefresh    = (uint32_t)std::round(timing.act_frame_rate),
+        .vtotal      = sc<uint16_t>(vsync_end + timing.v_back_porch),
+        .vrefresh    = sc<uint32_t>(std::round(timing.act_frame_rate)),
         .flags       = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_PVSYNC,
     };
-    snprintf(modeInfo.name, sizeof(modeInfo.name), "%dx%d", (int)MODE->pixelSize.x, (int)MODE->pixelSize.y);
+    snprintf(modeInfo.name, sizeof(modeInfo.name), "%dx%d", sc<int>(MODE->pixelSize.x), sc<int>(MODE->pixelSize.y));
 
     TRACE(connector->backend->log(AQ_LOG_TRACE,
                                   std::format("drm: calculateMode: modeline dump: {} {} {} {} {} {} {} {} {} {} {}", modeInfo.clock, modeInfo.hdisplay, modeInfo.hsync_start,
