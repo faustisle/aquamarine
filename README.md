@@ -1,4 +1,6 @@
 ## Aquamarine
+**Aquamarine version:** 0.16.0  
+**Last upstream commit:** [`409a243`](https://github.com/hyprwm/aquamarine/commit/409a243871a540c75d3c9be79a074469075f26fe) (drm: don't async flip on modesets)
 
 Aquamarine is a very light linux rendering backend library. It provides basic abstractions
 for an application to render on a Wayland session (in a window) or a native DRM session.
